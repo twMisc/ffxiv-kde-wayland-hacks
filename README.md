@@ -16,10 +16,11 @@ Personal collection of targeted workarounds for playing **FINAL FANTASY XIV** (`
 
 ## Tested Environment
 
-- **OS:** CachyOS Linux
-- **Desktop / Compositor:** KDE Plasma 6 / KWin Wayland
-- **GPU / Display:** AMD RX 9070 XT, 2560x1440 @ 480 Hz VRR
-- **Proton / Game:** `proton-cachyos-native` (`PROTON_ENABLE_WAYLAND=1`), `ffxiv_dx11.exe`
+- **OS / Kernel:** CachyOS Linux (`7.3.6-3-cachyos`)
+- **Desktop / Compositor:** KDE Plasma `6.8.3` (`plasma-workspace 6.8.3-1.1`), KWin `6.8.3` (`kwin 6.8.3-3.1`) Wayland
+- **GPU / Driver / Display:** AMD RX 9070 XT, Mesa `26.2.6` (`3:26.2.6-1`), 2560x1440 @ 480 Hz VRR
+- **Proton / Game:** `proton-cachyos-native 1:11.0.20261015-1` (`PROTON_ENABLE_WAYLAND=1`), `ffxiv_dx11.exe`
+- **Input Method (`xiv-norepeat`):** `fcitx5 5.1.24-1.1`
 
 ## License
 
