@@ -1,0 +1,8 @@
+*.so
+*.o
+libkeepcursor/x86_64/
+libkeepcursor/i686/
+libkeepcursor/i386
+__pycache__/
+*.pyc
+.DS_Store

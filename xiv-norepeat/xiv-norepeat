@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Disable KDE key repeat only while FFXIV is the active focused window.
+
+Usage: xiv-norepeat [--debug] [launcher command...]
+"""
+
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+DBUS_IFACE = "io.github.local.XivNoRepeat"
+DBUS_PATH = "/Focus"
+KWIN_VKBD_PATH = "/VirtualKeyboard"
+KWIN_VKBD_IFACE = "org.kde.kwin.VirtualKeyboard"
+DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
+GAME_EXE = "ffxiv_dx11.exe"
+GAME_CLASS = "ffxiv_dx11"
+GAME_CAPTION = "FINAL FANTASY XIV"
+POLL_SECONDS = 2
+IM_REFRESH_DELAY_MS = 40
+IM_REACTIVATE_DELAY_MS = 20
+
+
+def log_debug(enabled, msg):
+    if enabled:
+        print(f"[xiv-norepeat] {msg}", file=sys.stderr, flush=True)
+
+
+def parse_args(argv):
+    debug = os.environ.get("XIV_NOREPEAT_DEBUG", "") == "1"
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--debug":
+            debug = True
+            i += 1
+        elif arg == "--":
+            i += 1
+            break
+        else:
+            break
+    return debug, argv[i:]
+
+
+def read_key_repeat():
+    try:
+        res = subprocess.run(
+            [
+                "kreadconfig6",
+                "--file",
+                "kcminputrc",
+                "--group",
+                "Keyboard",
+                "--key",
+                "KeyRepeat",
+                "--default",
+                "repeat",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        val = res.stdout.strip()
+        return val or "repeat"
+    except OSError:
+        return "repeat"
+
+
+def write_key_repeat(value):
+    subprocess.run(
+        [
+            "kwriteconfig6",
+            "--notify",
+            "--file",
+            "kcminputrc",
+            "--group",
+            "Keyboard",
+            "--key",
+            "KeyRepeat",
+            value,
+        ],
+        check=False,
+    )
+
+
+def read_proc_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def ffxiv_running():
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        if GAME_EXE in read_proc_cmdline(entry).lower():
+            return True
+    return False
+
+
+def is_ffxiv_window(pid_str, resource_class, resource_name, caption):
+    try:
+        pid = int(str(pid_str).strip())
+    except (ValueError, TypeError):
+        pid = 0
+
+    if pid > 0:
+        if GAME_EXE in read_proc_cmdline(pid).lower():
+            return True
+
+    if GAME_CLASS in (resource_class or "").lower() or GAME_CLASS in (resource_name or "").lower():
+        return True
+
+    if caption == GAME_CAPTION:
+        return True
+
+    return False
+
+
+class RepeatController:
+    def __init__(self, orig_repeat, initial_repeat, debug=False):
+        self.orig_repeat = orig_repeat
+        self.current_repeat = initial_repeat
+        self.debug = debug
+
+    @property
+    def is_disabled(self):
+        return self.current_repeat == "nothing"
+
+    def set_repeat(self, value):
+        if value == self.current_repeat:
+            return False
+        log_debug(self.debug, f"KeyRepeat: {self.current_repeat} -> {value}")
+        write_key_repeat(value)
+        self.current_repeat = value
+        return True
+
+    def set_focused(self, focused):
+        if focused:
+            return self.set_repeat("nothing")
+        return self.set_repeat(self.orig_repeat)
+
+    def restore(self):
+        if self.is_disabled:
+            return self.set_repeat(self.orig_repeat)
+        return False
+
+
+def acquire_lock():
+    lock_path = f"/tmp/xiv-norepeat-{os.getuid()}.lock"
+    lock_fd = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_fd.close()
+        return None
+    lock_fd.write(f"{os.getpid()}\n")
+    lock_fd.flush()
+    return lock_fd
+
+
+def make_kwin_js(bus_name):
+    service_json = json.dumps(bus_name)
+    return f"""var SERVICE = {service_json};
+function notify(win) {{
+    if (!win) {{
+        callDBus(SERVICE, "{DBUS_PATH}", "{DBUS_IFACE}", "OnActiveWindow", "0", "", "", "");
+        return;
+    }}
+    callDBus(
+        SERVICE,
+        "{DBUS_PATH}",
+        "{DBUS_IFACE}",
+        "OnActiveWindow",
+        String(win.pid || 0),
+        String(win.resourceClass || ""),
+        String(win.resourceName || ""),
+        String(win.caption || "")
+    );
+}}
+workspace.windowActivated.connect(notify);
+notify(workspace.activeWindow);
+"""
+
+
+def run_polling_fallback(controller, launcher_proc, debug):
+    log_debug(debug, "Using fallback pgrep-style polling")
+    try:
+        while True:
+            launcher_alive = launcher_proc is not None and launcher_proc.poll() is None
+            game_alive = ffxiv_running()
+            if launcher_proc is not None and not launcher_alive and not game_alive:
+                break
+            controller.set_focused(game_alive)
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        pass
+
+
+def main():
+    debug, cmd = parse_args(sys.argv[1:])
+
+    lock_fd = acquire_lock()
+    if lock_fd is None:
+        if cmd:
+            log_debug(debug, "Watcher already running; launching command directly")
+            os.execvp(cmd[0], cmd)
+        else:
+            print("xiv-norepeat is already running.", file=sys.stderr)
+            return 0
+
+    raw_repeat = read_key_repeat()
+    orig_repeat = "repeat" if not raw_repeat or raw_repeat == "nothing" else raw_repeat
+    controller = RepeatController(orig_repeat=orig_repeat, initial_repeat=raw_repeat, debug=debug)
+    restored_on_start = False
+    if raw_repeat == "nothing":
+        log_debug(debug, f"Recovering leftover KeyRepeat=nothing -> {orig_repeat}")
+        restored_on_start = controller.restore()
+
+    launcher_proc = subprocess.Popen(cmd) if cmd else None
+
+    bus = None
+    im_refresher = None
+    script_loaded = False
+    plugin_name = f"xiv_norepeat_{os.getpid()}"
+    js_path = None
+
+    try:
+        import dbus
+        import dbus.service
+        from dbus.mainloop.glib import DBusGMainLoop
+        from gi.repository import GLib
+
+        DBusGMainLoop(set_as_default=True)
+        bus = dbus.SessionBus()
+        bus_name_str = f"{DBUS_IFACE}.p{os.getpid()}"
+        bus_name = dbus.service.BusName(bus_name_str, bus=bus)
+
+        class VirtualKeyboardRefresher:
+            """Bounce KWin VirtualKeyboard.active after KeyRepeat changes so fcitx5
+            receives fresh repeat_info via InputMethod::installKeyboardGrab()."""
+
+            def __init__(self):
+                self.refresh_timer_id = None
+                self.reactivate_timer_id = None
+                self.im_deactivated_by_us = False
+
+            def cancel_im_timers(self):
+                if self.refresh_timer_id is not None:
+                    GLib.source_remove(self.refresh_timer_id)
+                    self.refresh_timer_id = None
+                if self.reactivate_timer_id is not None:
+                    GLib.source_remove(self.reactivate_timer_id)
+                    self.reactivate_timer_id = None
+
+            def get_vkbd_active(self):
+                return bool(
+                    bus.call_blocking(
+                        "org.kde.KWin",
+                        KWIN_VKBD_PATH,
+                        DBUS_PROPS_IFACE,
+                        "Get",
+                        "ss",
+                        (KWIN_VKBD_IFACE, "active"),
+                    )
+                )
+
+            def set_vkbd_active(self, active):
+                bus.call_blocking(
+                    "org.kde.KWin",
+                    KWIN_VKBD_PATH,
+                    DBUS_PROPS_IFACE,
+                    "Set",
+                    "ssv",
+                    (KWIN_VKBD_IFACE, "active", dbus.Boolean(active)),
+                )
+
+            def schedule_im_refresh(self):
+                self.cancel_im_timers()
+                self.refresh_timer_id = GLib.timeout_add(
+                    IM_REFRESH_DELAY_MS, self.do_deactivate
+                )
+
+            def do_deactivate(self):
+                self.refresh_timer_id = None
+                try:
+                    active = self.get_vkbd_active()
+                    log_debug(debug, f"VirtualKeyboard.active={active}")
+                    if not active and not self.im_deactivated_by_us:
+                        return False
+                    if active:
+                        self.set_vkbd_active(False)
+                        self.im_deactivated_by_us = True
+                        log_debug(debug, "Bouncing VirtualKeyboard.active: True -> False")
+                    self.reactivate_timer_id = GLib.timeout_add(
+                        IM_REACTIVATE_DELAY_MS, self.do_reactivate
+                    )
+                except Exception as exc:
+                    log_debug(debug, f"VirtualKeyboard deactivate skipped: {exc}")
+                return False
+
+            def do_reactivate(self):
+                self.reactivate_timer_id = None
+                try:
+                    self.set_vkbd_active(True)
+                    self.im_deactivated_by_us = False
+                    log_debug(debug, "Bouncing VirtualKeyboard.active: False -> True")
+                except Exception as exc:
+                    log_debug(debug, f"VirtualKeyboard reactivate skipped: {exc}")
+                return False
+
+            def cleanup(self, restored_repeat):
+                self.cancel_im_timers()
+                if self.im_deactivated_by_us:
+                    try:
+                        self.set_vkbd_active(True)
+                        self.im_deactivated_by_us = False
+                    except Exception:
+                        pass
+                elif restored_repeat:
+                    time.sleep(IM_REFRESH_DELAY_MS / 1000.0)
+                    try:
+                        if self.get_vkbd_active():
+                            self.set_vkbd_active(False)
+                            time.sleep(IM_REACTIVATE_DELAY_MS / 1000.0)
+                            self.set_vkbd_active(True)
+                    except Exception:
+                        pass
+
+        im_refresher = VirtualKeyboardRefresher()
+
+        class FocusReceiver(dbus.service.Object):
+            @dbus.service.method(DBUS_IFACE, in_signature="ssss", out_signature="")
+            def OnActiveWindow(self, pid_str, resource_class, resource_name, caption):
+                focused = is_ffxiv_window(pid_str, resource_class, resource_name, caption)
+                log_debug(
+                    debug,
+                    f"activeWindow pid={pid_str!r} class={resource_class!r} "
+                    f"name={resource_name!r} caption={caption!r} -> ffxiv={focused}",
+                )
+                if controller.set_focused(focused):
+                    im_refresher.schedule_im_refresh()
+
+        receiver = FocusReceiver(bus_name, DBUS_PATH)
+        _ = receiver  # keep reference alive
+
+        with tempfile.NamedTemporaryFile(
+            prefix="xiv-norepeat-",
+            suffix=".js",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as js_file:
+            js_file.write(make_kwin_js(bus_name_str))
+            js_path = js_file.name
+
+        script_id = int(
+            bus.call_blocking(
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting",
+                "loadScript",
+                "ss",
+                (js_path, plugin_name),
+            )
+        )
+        if script_id < 0:
+            raise RuntimeError(f"KWin loadScript returned {script_id}")
+        script_loaded = True
+
+        try:
+            bus.call_blocking(
+                "org.kde.KWin",
+                f"/Scripting/Script{script_id}",
+                "org.kde.kwin.Script",
+                "run",
+                "",
+                (),
+            )
+        except dbus.DBusException:
+            bus.call_blocking(
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting",
+                "start",
+                "",
+                (),
+            )
+
+        if restored_on_start and im_refresher.refresh_timer_id is None and im_refresher.reactivate_timer_id is None:
+            im_refresher.schedule_im_refresh()
+
+        log_debug(debug, f"Loaded KWin script {plugin_name} (id={script_id})")
+
+        loop = GLib.MainLoop()
+
+        if launcher_proc is not None:
+            def check_alive():
+                if launcher_proc.poll() is None or ffxiv_running():
+                    return True
+                log_debug(debug, "Launcher and FFXIV exited; stopping")
+                loop.quit()
+                return False
+
+            GLib.timeout_add_seconds(POLL_SECONDS, check_alive)
+
+        def on_signal(*_args):
+            log_debug(debug, "Received termination signal; stopping")
+            loop.quit()
+            return GLib.SOURCE_REMOVE
+
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_signal)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_signal)
+
+        loop.run()
+    except Exception as exc:
+        if js_path is not None:
+            try:
+                os.unlink(js_path)
+            except OSError:
+                pass
+            js_path = None
+        print(
+            f"xiv-norepeat: KWin focus hook unavailable ({exc}); falling back to process polling.",
+            file=sys.stderr,
+        )
+        run_polling_fallback(controller, launcher_proc, debug)
+    finally:
+        restored_repeat = controller.restore()
+        if im_refresher is not None:
+            im_refresher.cleanup(restored_repeat)
+        if script_loaded and bus is not None:
+            try:
+                bus.call_blocking(
+                    "org.kde.KWin",
+                    "/Scripting",
+                    "org.kde.kwin.Scripting",
+                    "unloadScript",
+                    "s",
+                    (plugin_name,),
+                )
+            except Exception:
+                pass
+        if js_path is not None:
+            try:
+                os.unlink(js_path)
+            except OSError:
+                pass
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except OSError:
+                pass
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
