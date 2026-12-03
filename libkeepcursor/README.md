@@ -15,7 +15,7 @@ On KWin Wayland with Direct Scanout and VRR enabled, hiding the cursor tears dow
 
 ## How It Works
 
-1. **Zero Wayland link dependency (`RTLD_NOLOAD`):** `libkeepcursor.so` links only against `libc.so.6`. It hooks `wl_proxy_marshal_flags`, `wl_proxy_marshal`, `wl_proxy_destroy`, and `wl_display_disconnect`, and resolves real `libwayland-client.so.0` symbols using `dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_NOLOAD)` (falling back to `RTLD_NEXT` / `RTLD_DEFAULT`). This avoids pulling `libwayland-client` into non-Wayland processes while still finding Wayland when Wine loads `winewayland.so` with `RTLD_LOCAL`.
+1. **Zero Wayland link dependency (`RTLD_NOLOAD`):** `libkeepcursor.so` links only against `libc.so.6`. It hooks `wl_proxy_marshal_flags`, `wl_proxy_destroy`, and `wl_display_disconnect`, and resolves real `libwayland-client.so.0` symbols using `dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_NOLOAD)` (falling back to `RTLD_NEXT` / `RTLD_DEFAULT`). This avoids pulling `libwayland-client` into non-Wayland processes while still finding Wayland when Wine loads `winewayland.so` with `RTLD_LOCAL`.
 2. **Per-display state isolation:** Tracks bound `wl_compositor`, `wl_shm`, `wl_seat`, `wl_pointer`, and `wp_cursor_shape_device_v1` objects per `wl_display *`, so auxiliary short-lived Wayland connections (such as Vulkan WSI) disconnecting do not clobber the main game display.
 3. **Persistent `4x4` transparent `wl_shm` cursor:** Lazily creates a `4x4` `ARGB8888` all-zero (`0x00000000`) `wl_shm` cursor surface per display.
    - KWin considers a cursor blank only when width/height `<= 0` (it does not inspect pixel alpha), so a non-zero transparent surface keeps the hardware cursor plane active (`FB_ID != 0`).
@@ -54,25 +54,28 @@ make x86_64
 
 In your Proton/Wine launch options (for example Steam or XIVLauncher with `PROTON_ENABLE_WAYLAND=1`):
 
+In shell-evaluated launch options (such as Steam), escape `$PLATFORM` (or single-quote the value) so `/bin/sh` does not expand it before `ld.so` sees it:
+
 ```bash
-LD_PRELOAD=$HOME/.local/share/keepcursor/$PLATFORM/libkeepcursor.so %command%
+LD_PRELOAD=$HOME/.local/share/keepcursor/\$PLATFORM/libkeepcursor.so %command%
 ```
 
-*(If `$PLATFORM` is not expanded by your launcher, point directly to `.../x86_64/libkeepcursor.so` for 64-bit Wine/Proton or use `\$LIB` if your setup uses multilib dynamic linker tokens.)*
+In GUI environment-variable fields that do not pass through a shell (such as XIVLauncher), pass `$PLATFORM` unescaped (`.../$PLATFORM/libkeepcursor.so`). If `$PLATFORM` is not expanded in your setup, point directly to `.../x86_64/libkeepcursor.so` for 64-bit Wine/Proton or use `\$LIB` where multilib dynamic linker tokens are supported.
 
 ### Debugging
 
 Enable debug logging with `KEEPCURSOR_DEBUG=1`:
 
 ```bash
-KEEPCURSOR_DEBUG=1 LD_PRELOAD=$HOME/.local/share/keepcursor/$PLATFORM/libkeepcursor.so %command%
+KEEPCURSOR_DEBUG=1 LD_PRELOAD=$HOME/.local/share/keepcursor/\$PLATFORM/libkeepcursor.so %command%
 ```
 
-Logs are appended to `/tmp/keepcursor.log` (capped at **200 lines per process**; interception continues silently after the cap).
+Logs are appended to `/tmp/keepcursor-<uid>.log` (capped at **200 lines per process**; interception continues silently after the cap).
 
 ## Caveats & Limitations
 
 - **Tailored for Wine/Proton Native Wayland on KWin:** built around Wine's `wl_surface.destroy` + `wl_pointer.set_cursor(NULL)` cursor-hiding sequence and KWin's cursor-plane selection heuristics.
+- **`wl_surface.attach(NULL)` behavior:** preemptively switches to the blank cursor on `wl_surface.attach(NULL)` as well as `wl_surface.destroy`. That works cleanly for Wine's hide path, though a non-Wine Wayland client that detaches and later re-attaches a buffer on a reused cursor surface without calling `set_cursor` again would stay on the blank surface.
 - **Compositor assumption:** relies on the compositor treating a `4x4` transparent `wl_shm` cursor surface as active on the hardware cursor plane without breaking Direct Scanout.
 - **Other apps:** if preloaded into non-FFXIV Wayland apps that expect `set_cursor(NULL)` to truly leave the pointer un-surfaced, they will instead receive an invisible `4x4` cursor surface.
-- **No `wl_proxy_marshal_constructor` hooks:** targets modern `libwayland-client` using `wl_proxy_marshal_flags` / `wl_proxy_marshal` / `wl_proxy_destroy` / `wl_display_disconnect`.
+- **Modern `wl_proxy_marshal_flags` callers only:** hooks `wl_proxy_marshal_flags`, `wl_proxy_destroy`, and `wl_display_disconnect` (no `wl_proxy_marshal` or `wl_proxy_marshal_constructor` hooks).
