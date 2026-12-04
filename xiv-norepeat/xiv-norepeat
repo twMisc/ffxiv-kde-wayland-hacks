@@ -162,12 +162,19 @@ class RepeatController:
 
 def acquire_lock():
     lock_path = f"/tmp/xiv-norepeat-{os.getuid()}.lock"
-    lock_fd = open(lock_path, "w")
+    fd = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
+    lock_fd = os.fdopen(fd, "r+")
     try:
         fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         lock_fd.close()
         return None
+    lock_fd.seek(0)
+    lock_fd.truncate()
     lock_fd.write(f"{os.getpid()}\n")
     lock_fd.flush()
     return lock_fd
@@ -199,6 +206,11 @@ notify(workspace.activeWindow);
 
 def run_polling_fallback(controller, launcher_proc, debug):
     log_debug(debug, "Using fallback pgrep-style polling")
+
+    def on_sigterm(_signum, _frame):
+        raise SystemExit(0)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
     try:
         while True:
             launcher_alive = launcher_proc is not None and launcher_proc.poll() is None
@@ -207,8 +219,10 @@ def run_polling_fallback(controller, launcher_proc, debug):
                 break
             controller.set_focused(game_alive)
             time.sleep(POLL_SECONDS)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def main():
@@ -236,7 +250,7 @@ def main():
     bus = None
     im_refresher = None
     script_loaded = False
-    plugin_name = f"xiv_norepeat_{os.getpid()}"
+    plugin_name = "xiv_norepeat"
     js_path = None
 
     try:
@@ -326,6 +340,8 @@ def main():
             def cleanup(self, restored_repeat):
                 self.cancel_im_timers()
                 if self.im_deactivated_by_us:
+                    if restored_repeat:
+                        time.sleep(IM_REFRESH_DELAY_MS / 1000.0)
                     try:
                         self.set_vkbd_active(True)
                         self.im_deactivated_by_us = False
@@ -367,6 +383,18 @@ def main():
         ) as js_file:
             js_file.write(make_kwin_js(bus_name_str))
             js_path = js_file.name
+
+        try:
+            bus.call_blocking(
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting",
+                "unloadScript",
+                "s",
+                (plugin_name,),
+            )
+        except Exception:
+            pass
 
         script_id = int(
             bus.call_blocking(
@@ -466,6 +494,8 @@ def main():
             except OSError:
                 pass
 
+    if launcher_proc is not None and launcher_proc.returncode is not None:
+        return launcher_proc.returncode
     return 0
 
 

@@ -187,6 +187,36 @@ static struct kc_display *kc_find_fallback_display_locked(void) {
     return kc_find_or_alloc_display_locked(NULL);
 }
 
+static void kc_forget_proxy_locked(struct wl_proxy *proxy) {
+    if (!proxy)
+        return;
+    for (int i = 0; i < KC_MAX_DISPLAYS; i++) {
+        struct kc_display *d = &g_displays[i];
+        if (!d->in_use)
+            continue;
+        kc_array_remove(d->registries, proxy);
+        kc_array_remove(d->seats, proxy);
+        kc_array_remove(d->pointers, proxy);
+        kc_array_remove(d->shape_devs, proxy);
+        if (d->last_pointer == proxy) {
+            d->last_pointer = NULL;
+            d->active_cursor_surface = NULL;
+        }
+        if (d->active_cursor_surface == proxy) {
+            d->active_cursor_surface = NULL;
+        }
+        if (d->compositor == proxy) {
+            d->compositor = NULL;
+            d->blank_surface = NULL;
+            d->blank_buffer = NULL;
+        } else if (d->shm == proxy) {
+            d->shm = NULL;
+            d->blank_surface = NULL;
+            d->blank_buffer = NULL;
+        }
+    }
+}
+
 static void kc_init_proc_info(void) {
     g_pid = (int)getpid();
     int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
@@ -218,8 +248,11 @@ static void kc_log(const char *fmt, ...) {
     pthread_mutex_lock(&g_log_lock);
     if (g_pid == 0)
         kc_init_proc_info();
-    if (g_log_fd < 0)
-        g_log_fd = open("/tmp/keepcursor.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (g_log_fd < 0) {
+        char log_path[64];
+        snprintf(log_path, sizeof(log_path), "/tmp/keepcursor-%lu.log", (unsigned long)getuid());
+        g_log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    }
 
     char line[512];
     int pos = snprintf(line, sizeof(line), "[keepcursor pid=%d comm=%s] ", g_pid, g_comm);
@@ -232,10 +265,10 @@ static void kc_log(const char *fmt, ...) {
         va_end(ap);
         if (n > 0) {
             pos += n;
-            if (pos >= (int)sizeof(line))
-                pos = (int)sizeof(line) - 1;
         }
     }
+    if (pos >= (int)sizeof(line))
+        pos = (int)sizeof(line) - 1;
     line[pos++] = '\n';
 
     ssize_t w1 = write(STDERR_FILENO, line, (size_t)pos);
@@ -534,6 +567,9 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy,
     const struct wl_interface *proxy_iface = NULL;
     const char *sig = NULL;
     if (proxy) {
+        /* libwayland-client has no public wl_proxy_get_interface(); wl_object
+         * (whose first field is const struct wl_interface *) is the first member
+         * of struct wl_proxy. */
         proxy_iface = *(const struct wl_interface *const *)proxy;
         if (proxy_iface && opcode < (uint32_t)proxy_iface->method_count && proxy_iface->methods) {
             sig = proxy_iface->methods[opcode].signature;
@@ -681,6 +717,12 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy,
         }
     }
 
+    if ((flags & WL_MARSHAL_FLAG_DESTROY) && proxy) {
+        pthread_mutex_lock(&g_lock);
+        kc_forget_proxy_locked(proxy);
+        pthread_mutex_unlock(&g_lock);
+    }
+
     struct wl_proxy *ret =
         real_marshal_array_flags(proxy, opcode, interface, version, flags, args);
 
@@ -769,35 +811,11 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy,
 void wl_proxy_destroy(struct wl_proxy *proxy) {
     ensure_wayland_syms();
 
-    pthread_mutex_lock(&g_lock);
     if (proxy != NULL) {
-        for (int i = 0; i < KC_MAX_DISPLAYS; i++) {
-            struct kc_display *d = &g_displays[i];
-            if (!d->in_use)
-                continue;
-            kc_array_remove(d->registries, proxy);
-            kc_array_remove(d->seats, proxy);
-            kc_array_remove(d->pointers, proxy);
-            kc_array_remove(d->shape_devs, proxy);
-            if (d->last_pointer == proxy) {
-                d->last_pointer = NULL;
-                d->active_cursor_surface = NULL;
-            }
-            if (d->active_cursor_surface == proxy) {
-                d->active_cursor_surface = NULL;
-            }
-            if (d->compositor == proxy) {
-                d->compositor = NULL;
-                d->blank_surface = NULL;
-                d->blank_buffer = NULL;
-            } else if (d->shm == proxy) {
-                d->shm = NULL;
-                d->blank_surface = NULL;
-                d->blank_buffer = NULL;
-            }
-        }
+        pthread_mutex_lock(&g_lock);
+        kc_forget_proxy_locked(proxy);
+        pthread_mutex_unlock(&g_lock);
     }
-    pthread_mutex_unlock(&g_lock);
 
     if (real_proxy_destroy)
         real_proxy_destroy(proxy);
